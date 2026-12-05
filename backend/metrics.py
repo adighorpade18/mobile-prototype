@@ -1,8 +1,12 @@
 """Pure calculation functions — no FastAPI, no I/O, easy to test."""
 
-_FILLER_SINGLE = {
-    "um", "uh", "er", "like", "basically", "actually", "so", "matlab", "na",
-}
+from config import (
+    FILLER_WORDS,
+    IDEAL_WPM_MAX,
+    IDEAL_WPM_MIN,
+    LONG_PAUSE_SECONDS,
+    PRESENCE_LOW_SCORE,
+)
 
 
 def words_per_minute(words: list[dict]) -> float:
@@ -13,7 +17,7 @@ def words_per_minute(words: list[dict]) -> float:
     return len(words) / (duration / 60) if duration > 0 else 0.0
 
 
-def find_pauses(words: list[dict], threshold: float = 1.5) -> list[dict]:
+def find_pauses(words: list[dict], threshold: float = LONG_PAUSE_SECONDS) -> list[dict]:
     """Return [{start, duration}] for every gap longer than threshold seconds."""
     pauses = []
     for i in range(len(words) - 1):
@@ -32,7 +36,7 @@ def count_fillers(words: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
 
     for w in cleaned:
-        if w in _FILLER_SINGLE:
+        if w in FILLER_WORDS:
             counts[w] = counts.get(w, 0) + 1
 
     # bigram: "you know"
@@ -58,13 +62,13 @@ def score_voice(
     speech_minutes: float,
 ) -> tuple[float, str]:
     """0–10 weighted: pace 50%, fillers-per-min 30%, long pauses 20%."""
-    # Pace: ideal 120–160 wpm; outside that range lose 0.08 pts per wpm
-    if 120 <= wpm <= 160:
+    # Pace: inside the ideal range = full marks; outside lose 0.08 pts per wpm
+    if IDEAL_WPM_MIN <= wpm <= IDEAL_WPM_MAX:
         pace_pts = 10.0
-    elif wpm < 120:
-        pace_pts = max(0.0, 10.0 - (120 - wpm) * 0.08)
+    elif wpm < IDEAL_WPM_MIN:
+        pace_pts = max(0.0, 10.0 - (IDEAL_WPM_MIN - wpm) * 0.08)
     else:
-        pace_pts = max(0.0, 10.0 - (wpm - 160) * 0.08)
+        pace_pts = max(0.0, 10.0 - (wpm - IDEAL_WPM_MAX) * 0.08)
 
     # Fillers per minute: lose 2 pts per filler/min
     fpm = total_fillers / max(speech_minutes, 0.1)
@@ -75,7 +79,7 @@ def score_voice(
 
     value = round(pace_pts * 0.5 + filler_pts * 0.3 + pause_pts * 0.2, 1)
     how = (
-        f"pace {wpm:.0f} wpm (ideal 120–160), "
+        f"pace {wpm:.0f} wpm (ideal {IDEAL_WPM_MIN}–{IDEAL_WPM_MAX}), "
         f"{total_fillers} filler(s), {pause_count} long pause(s)"
     )
     return value, how
@@ -110,10 +114,11 @@ def top_fixes(
         issues.append((0, f'Say "{m["better"]}" instead of "{m["said"]}"'))
 
     # Pace
-    if wpm > 0 and wpm < 110:
-        issues.append((1, f"Speak faster — {wpm:.0f} wpm is too slow (aim for 120–160)"))
-    elif wpm > 170:
-        issues.append((1, f"Slow down — {wpm:.0f} wpm is too fast (aim for 120–160)"))
+    aim = f"aim for {IDEAL_WPM_MIN}–{IDEAL_WPM_MAX}"
+    if 0 < wpm < IDEAL_WPM_MIN - 10:
+        issues.append((1, f"Speak faster — {wpm:.0f} wpm is too slow ({aim})"))
+    elif wpm > IDEAL_WPM_MAX + 10:
+        issues.append((1, f"Slow down — {wpm:.0f} wpm is too fast ({aim})"))
 
     # Fillers
     total_f = sum(filler_counts.values())
@@ -126,7 +131,7 @@ def top_fixes(
         issues.append((3, f"{len(pauses)} long pause(s) — pause intentionally, not mid-thought"))
 
     # Presence
-    if presence_score is not None and presence_score < 6.0:
+    if presence_score is not None and presence_score < PRESENCE_LOW_SCORE:
         issues.append((4, "Look at the camera more and smile — presence score is low"))
 
     issues.sort(key=lambda x: x[0])

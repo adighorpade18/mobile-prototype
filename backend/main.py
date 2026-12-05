@@ -1,46 +1,22 @@
-"""SpeakCoach backend — accepts an audio file, returns a grammar report."""
+"""SpeakCoach backend — POST an audio answer, get one full report back.
+
+Flow: check file -> Whisper transcript -> silence guard -> LLM grammar -> metrics.
+Settings live in config.py (override them in .env).
+"""
 
 import json
-import os
-from io import BytesIO
 from typing import Optional
 
-import mutagen
-from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from groq import Groq
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
-from metrics import (
-    count_fillers,
-    find_pauses,
-    score_presence,
-    score_voice,
-    score_words,
-    top_fixes,
-    words_per_minute,
-)
-
-# ── 1. Env & Groq client ────────────────────────────────────────────────────
-load_dotenv()
-_key = os.getenv("GROQ_API_KEY")
-if not _key:
-    raise RuntimeError("GROQ_API_KEY is not set — add it to backend/.env and restart.")
-client = Groq(api_key=_key)
-
-# ── 2. Pydantic models ───────────────────────────────────────────────────────
-class Mistake(BaseModel):
-    said: str        # exact words the student used
-    better: str      # corrected phrasing
-    why: str         # one-sentence English reason
-    why_hindi: str   # one-sentence Hindi reason
+import config
+import metrics
+from grammar import Mistake, check_grammar
+from speech import build_prompt, check_duration, silence_error, transcribe
 
 
-class AnalysisResult(BaseModel):
-    mistakes: list[Mistake]
-    better_answer: str
-
-
+# ── Response shape ───────────────────────────────────────────────────────────
 class WordTimestamp(BaseModel):
     word: str
     start: float
@@ -54,7 +30,7 @@ class PauseInfo(BaseModel):
 
 class ScoreInfo(BaseModel):
     value: float | None   # 0–10, or null if data unavailable
-    how: str | None       # one-line explanation of how it was calculated
+    how: str | None       # one-line explanation of the score
 
 
 class AnalyzeResponse(BaseModel):
@@ -69,165 +45,81 @@ class AnalyzeResponse(BaseModel):
     score_voice: ScoreInfo
     score_presence: ScoreInfo
     top_fixes: list[str]
+    # Face numbers measured on the phone, echoed back for the report screen.
+    eye_contact_pct: Optional[int] = None
+    smile_pct: Optional[int] = None
+    head_movement: Optional[str] = None
 
 
-# ── 3. App ───────────────────────────────────────────────────────────────────
 app = FastAPI(title="SpeakCoach")
 
-_ALLOWED = {"m4a", "mp3", "wav", "webm"}
-_MAX_SECONDS = 120
-_MAX_BYTES_WEBM = 10 * 1024 * 1024  # 10 MB proxy for webm (no easy header parse)
 
-
-# ── 4. Health ────────────────────────────────────────────────────────────────
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "stt_model": config.STT_MODEL, "llm_model": config.LLM_MODEL}
 
 
-# ── 5. Duration guard ────────────────────────────────────────────────────────
-def _check_duration(data: bytes, ext: str) -> None:
-    """Raise HTTP 400 if the audio is longer than 2 minutes."""
-    if ext == "webm":
-        if len(data) > _MAX_BYTES_WEBM:
-            raise HTTPException(400, "Audio must be under 2 minutes")
-        return
-    try:
-        audio = mutagen.File(BytesIO(data))
-        if audio is not None and audio.info.length > _MAX_SECONDS:
-            raise HTTPException(400, "Audio must be under 2 minutes")
-    except HTTPException:
-        raise
-    except Exception:
-        pass  # if mutagen can't parse it, let Groq surface the real error
-
-
-# ── 6. LLM grammar check (one retry on bad JSON) ─────────────────────────────
-_SYSTEM = """\
-You are an English speaking coach for Indian students preparing for job interviews.
-Find grammar or phrasing mistakes typical in Indian English, such as:
-- "Myself Rahul" → "My name is Rahul" or "I am Rahul"
-- "I am having" → "I have"
-- "revert back" → "reply" or "respond"
-- "passed out" (meaning graduated) → "graduated"
-- "do the needful" → "do what is needed"
-- "prepone" → "move to an earlier time"
-- doubled prepositions: "discuss about" → "discuss", "return back" → "return"
-- missing articles: "I joined company" → "I joined a company"
-
-Return ONLY this JSON — no extra text before or after:
-{
-  "mistakes": [
-    {
-      "said": "exact words the speaker used",
-      "better": "correct phrasing",
-      "why": "one short English sentence",
-      "why_hindi": "one short Hindi sentence"
-    }
-  ],
-  "better_answer": "full rewritten answer with all mistakes fixed"
-}
-If there are no mistakes, return an empty mistakes array."""
-
-
-def _check_grammar(transcript: str) -> AnalysisResult:
-    messages = [
-        {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": f"Transcript:\n{transcript}"},
-    ]
-
-    for attempt in range(2):
-        try:
-            resp = client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=messages,
-                response_format={"type": "json_object"},
-                temperature=0.2,
-            )
-        except Exception as e:
-            raise HTTPException(502, f"Grammar check failed: {e}")
-
-        raw = resp.choices[0].message.content
-        try:
-            return AnalysisResult(**json.loads(raw))
-        except (ValidationError, json.JSONDecodeError, TypeError):
-            if attempt == 0:
-                messages += [
-                    {"role": "assistant", "content": raw},
-                    {"role": "user", "content": "That was not valid JSON. Return ONLY the JSON object, nothing else."},
-                ]
-
-    raise HTTPException(502, "LLM returned invalid JSON after retry")
-
-
-# ── 7. POST /analyze ─────────────────────────────────────────────────────────
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze(
     file: UploadFile = File(...),
-    face: Optional[str] = Form(None),  # optional JSON: eye_contact_pct, smile_pct, head_movement
+    question: str = Form(""),          # interview question, used as Whisper context
+    name: str = Form(""),              # student's name, so Whisper/LLM spell it right
+    face: Optional[str] = Form(None),  # JSON: eye_contact_pct, smile_pct, head_movement
 ):
+    # 1. Validate the upload
     ext = (file.filename or "").rsplit(".", 1)[-1].lower()
-    if ext not in _ALLOWED:
-        raise HTTPException(400, f"Unsupported file type '.{ext}'. Use m4a, mp3, wav, or webm.")
-
+    if ext not in config.ALLOWED_EXTENSIONS:
+        raise HTTPException(400, f"Unsupported file type '.{ext}'.")
     data = await file.read()
-    _check_duration(data, ext)
+    check_duration(data, ext)
+    face_data = _parse_face(face)
+    name = name.strip()
 
-    # Parse optional face data
-    face_data: Optional[dict] = None
-    if face:
-        try:
-            face_data = json.loads(face)
-        except json.JSONDecodeError:
-            raise HTTPException(400, "face field must be valid JSON")
+    # 2. Speech to text
+    tx = transcribe(data, file.filename, ext, build_prompt(question, name))
+    if err := silence_error(tx):
+        raise HTTPException(422, err)
+    words = [{"word": w["word"], "start": w["start"], "end": w["end"]} for w in tx.words or []]
 
-    # Transcribe with Groq Whisper (word timestamps)
-    try:
-        tx = client.audio.transcriptions.create(
-            file=(file.filename, data, f"audio/{ext}"),
-            model="whisper-large-v3-turbo",
-            response_format="verbose_json",
-            timestamp_granularities=["word"],
-        )
-    except Exception as e:
-        raise HTTPException(502, f"Transcription failed: {e}")
+    # 3. Grammar
+    grammar = check_grammar(tx.text, name)
 
-    raw_words = [
-        {"word": w["word"], "start": w["start"], "end": w["end"]}
-        for w in (tx.words or [])
-    ]
+    # 4. Metrics + scores
+    wpm = metrics.words_per_minute(words)
+    pauses = metrics.find_pauses(words)
+    fillers = metrics.count_fillers(words)
+    speech_minutes = (words[-1]["end"] - words[0]["start"]) / 60 if len(words) >= 2 else 0.0
 
-    result = _check_grammar(tx.text)
-
-    # Calculate all metrics
-    wpm = words_per_minute(raw_words)
-    pauses_raw = find_pauses(raw_words)
-    fillers = count_fillers(raw_words)
-    total_fillers = sum(fillers.values())
-    speech_minutes = (
-        (raw_words[-1]["end"] - raw_words[0]["start"]) / 60
-        if len(raw_words) >= 2 else 0.0
+    s_words = metrics.score_words(len(grammar.mistakes), len(words))
+    s_voice = metrics.score_voice(wpm, sum(fillers.values()), len(pauses), speech_minutes)
+    s_presence = metrics.score_presence(face_data)
+    fixes = metrics.top_fixes(
+        [m.model_dump() for m in grammar.mistakes], wpm, fillers, pauses, s_presence[0],
     )
 
-    s_words_val, s_words_how = score_words(len(result.mistakes), len(raw_words))
-    s_voice_val, s_voice_how = score_voice(wpm, total_fillers, len(pauses_raw), speech_minutes)
-    s_pres_val, s_pres_how = score_presence(face_data)
-
-    fixes = top_fixes(
-        [m.model_dump() for m in result.mistakes],
-        wpm, fillers, pauses_raw, s_pres_val,
-    )
-
+    face_data = face_data or {}
     return AnalyzeResponse(
         transcript=tx.text,
-        words=[WordTimestamp(**w) for w in raw_words],
-        mistakes=result.mistakes,
-        better_answer=result.better_answer,
+        words=[WordTimestamp(**w) for w in words],
+        mistakes=grammar.mistakes,
+        better_answer=grammar.better_answer,
         words_per_minute=round(wpm, 1),
-        pauses=[PauseInfo(**p) for p in pauses_raw],
+        pauses=[PauseInfo(**p) for p in pauses],
         fillers=fillers,
-        score_words=ScoreInfo(value=s_words_val, how=s_words_how),
-        score_voice=ScoreInfo(value=s_voice_val, how=s_voice_how),
-        score_presence=ScoreInfo(value=s_pres_val, how=s_pres_how),
+        score_words=ScoreInfo(value=s_words[0], how=s_words[1]),
+        score_voice=ScoreInfo(value=s_voice[0], how=s_voice[1]),
+        score_presence=ScoreInfo(value=s_presence[0], how=s_presence[1]),
         top_fixes=fixes,
+        eye_contact_pct=face_data.get("eye_contact_pct"),
+        smile_pct=face_data.get("smile_pct"),
+        head_movement=face_data.get("head_movement"),
     )
+
+
+def _parse_face(face: Optional[str]) -> Optional[dict]:
+    if not face:
+        return None
+    try:
+        return json.loads(face)
+    except json.JSONDecodeError:
+        raise HTTPException(400, "face field must be valid JSON")
